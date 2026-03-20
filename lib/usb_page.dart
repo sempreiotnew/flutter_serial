@@ -162,8 +162,8 @@ Pkt? parsePkt(String line) {
   final msgId   = int.tryParse(parts[4].trim()) ?? 0;
   final ttl     = int.tryParse(parts[5].trim()) ?? 0;
   final typeRaw = parts[6].trim();
-  final fwd     = parts[7].trim().toLowerCase() == 'true';
-  final isRoot  = parts.length > 8 ? parts[8].trim().toLowerCase() == 'true' : false;
+  var   isRoot  = parts[7].trim().toLowerCase() == 'true';
+  final fwd     = parts.length > 8 ? parts[8].trim().toLowerCase() == 'true' : false;
   final rawJson = parts.length > 9 ? parts.sublist(9).join(';').trim() : '';
   final type    = _typeOf(typeRaw);
 
@@ -181,6 +181,9 @@ Pkt? parsePkt(String line) {
       if (j['origin_mac'] != null) {
         jsonOriginMac = canonMac(j['origin_mac'].toString());
       }
+
+      // is_root can be in JSON too — firmware sets it there
+      if (j['is_root'] == true) isRoot = true;
 
       if (type == MsgType.alarm) {
         alarmName     = j['name']?.toString() ?? '';
@@ -372,12 +375,10 @@ class MeshState extends ChangeNotifier {
 
     // ── Register nodes ────────────────────────────────────────
     // Root detection: is_root=true in CSV, OR src=00:00 (root sending)
-    if (p.isRoot && !isRoutingMac(p.src)) {
-      _reg(p.src, rssi: p.rssi, isRoot: true, countPkt: true);
-      rootMac = p.src;
-    } else if (p.src == kRoot && jsonOrig != null && !isRoutingMac(jsonOrig)) {
-      _reg(jsonOrig, isRoot: true, countPkt: false);
-      rootMac ??= jsonOrig;
+    // ROOT: src=00:00 AND is_root=true → origin_mac in JSON is the root device MAC
+    if (p.src == kRoot && p.isRoot && jsonOrig != null && !isRoutingMac(jsonOrig)) {
+      _reg(jsonOrig, isRoot: true, countPkt: true);
+      rootMac = jsonOrig;
     } else if (!isRoutingMac(p.src)) {
       _reg(p.src, rssi: p.rssi, countPkt: true);
     }
@@ -523,7 +524,7 @@ class MeshState extends ChangeNotifier {
 
   void clearAll() {
     packets.clear(); nodes.clear(); alarms.clear();
-    flashes.clear(); _palIdx = 0; _geralSeq = 0; rootMac = null;
+    flashes.clear(); _palIdx = 0; _geralSeq = 0; rootMac = null; rootMac = null;
     notifyListeners();
   }
 
@@ -1120,6 +1121,7 @@ class _TopoState extends State<TopoScreen> {
               painter: _TopoPainter(
                 nodeList: nodeList, edges: edges,
                 flashes: ms.flashes, now: DateTime.now(),
+                rootMac: ms.rootMac,
               ),
               child: const SizedBox.expand(),
             ),
@@ -1222,11 +1224,13 @@ class _DotKey extends StatelessWidget {
 
 // ─── Topology Painter ─────────────────────────────────────────
 class _TopoPainter extends CustomPainter {
-  final List<MeshNode>  nodeList;
+  final List<MeshNode>     nodeList;
   final Map<String, _Edge> edges;
-  final List<Flash>     flashes;
-  final DateTime        now;
-  const _TopoPainter({required this.nodeList, required this.edges, required this.flashes, required this.now});
+  final List<Flash>        flashes;
+  final DateTime           now;
+  final String?            rootMac;
+  const _TopoPainter({required this.nodeList, required this.edges,
+      required this.flashes, required this.now, this.rootMac});
 
   // ── Layout: root at top, BFS levels below ─────────────────
   Map<String, Offset> _layout(Size sz) {
@@ -1242,9 +1246,12 @@ class _TopoPainter extends CustomPainter {
       return pos;
     }
 
-    // Find root
+    // Find root — use authoritative rootMac, fall back to n.isRoot
     MeshNode? root;
-    for (final n in nodeList) { if (n.isRoot) { root = n; break; } }
+    if (rootMac != null) {
+      try { root = nodeList.firstWhere((n) => n.mac == rootMac); } catch (_) {}
+    }
+    root ??= nodeList.where((n) => n.isRoot).firstOrNull;
 
     // Build adjacency
     final adj = <String, Set<String>>{};
@@ -1362,14 +1369,35 @@ class _TopoPainter extends CustomPainter {
       final pulse = (sin(now.millisecondsSinceEpoch / 800.0) * 0.5 + 0.5);
       canvas.drawCircle(p, 30 + 7*pulse, Paint()..color = n.color.withOpacity(0.055*(1-pulse)));
       if (n.hasAlarm) canvas.drawCircle(p, 34 + 9*pulse, Paint()..color = C.fire.withOpacity(0.09+0.07*pulse));
-      if (n.isRoot)   canvas.drawCircle(p, 30, Paint()..color = C.purple.withOpacity(0.25)..strokeWidth = 3..style = PaintingStyle.stroke);
-      canvas.drawCircle(p, 26, Paint()..color = C.card);
-      canvas.drawCircle(p, 26, Paint()
-        ..color = n.hasAlarm ? C.fire.withOpacity(0.9) : n.color.withOpacity(0.65)
-        ..strokeWidth = n.hasAlarm ? 3.0 : 2.2..style = PaintingStyle.stroke);
-      canvas.drawCircle(p, 14, Paint()..color = n.color.withOpacity(0.14));
-      canvas.drawCircle(p,  8, Paint()..color = n.color..maskFilter = const MaskFilter.blur(BlurStyle.normal, 5));
-      canvas.drawCircle(p,  6, Paint()..color = n.color);
+      // Root crown
+      final _isRootNode = rootMac != null && n.mac == rootMac;
+      if (_isRootNode) {
+        canvas.drawCircle(p, 32, Paint()..color = C.purple.withOpacity(0.55)
+            ..strokeWidth = 3.0..style = PaintingStyle.stroke);
+        canvas.drawCircle(p, 37, Paint()..color = C.purple.withOpacity(0.18)
+            ..strokeWidth = 1.5..style = PaintingStyle.stroke);
+        // Crown spikes
+        final _sp = Paint()..color = C.purple.withOpacity(0.85);
+        for (int _i = 0; _i < 5; _i++) {
+          final _b = -3.14159/2 + (_i - 2) * 0.44;
+          final _tr = 38.0 + (_i % 2 == 0 ? 14.0 : 7.0);
+          final _tip = p + Offset(_tr*cos(_b), _tr*sin(_b));
+          final _bl  = p + Offset(32*cos(_b-0.17), 32*sin(_b-0.17));
+          final _br  = p + Offset(32*cos(_b+0.17), 32*sin(_b+0.17));
+          canvas.drawPath(Path()..moveTo(_tip.dx,_tip.dy)..lineTo(_bl.dx,_bl.dy)..lineTo(_br.dx,_br.dy)..close(), _sp);
+        }
+      }
+      final _dR = _isRootNode ? 30.0 : 26.0;
+      canvas.drawCircle(p, _dR, Paint()..color = C.card);
+      canvas.drawCircle(p, _dR, Paint()
+        ..color = n.hasAlarm ? C.fire.withOpacity(0.9)
+            : (_isRootNode ? C.purple.withOpacity(0.85) : n.color.withOpacity(0.65))
+        ..strokeWidth = (_isRootNode || n.hasAlarm) ? 3.0 : 2.2..style = PaintingStyle.stroke);
+      canvas.drawCircle(p, _dR*0.5, Paint()..color = (_isRootNode ? C.purple : n.color).withOpacity(0.14));
+      canvas.drawCircle(p, _isRootNode ? 10.0 : 8.0, Paint()..color = (_isRootNode ? C.purple : n.color)
+          ..maskFilter = const MaskFilter.blur(BlurStyle.normal, 5));
+      canvas.drawCircle(p, _isRootNode ? 7.0 : 5.0, Paint()..color = (_isRootNode ? C.purple : n.color));
+      if (_isRootNode) _text(canvas, 'ROOT', p, Colors.white.withOpacity(0.9), 8, FontWeight.w900);
       if (n.hasAlarm) {
         final bp = p + const Offset(19, -19);
         canvas.drawCircle(bp, 10, Paint()..color = C.bg);
@@ -1382,8 +1410,11 @@ class _TopoPainter extends CustomPainter {
         canvas.drawCircle(bp, 10, Paint()..color = n.color.withOpacity(0.65)..style = PaintingStyle.stroke..strokeWidth = 1.5);
         _text(canvas, '${n.peers.length}', bp, n.color, 10, FontWeight.w800);
       }
-      _text(canvas, n.label, p + const Offset(0, 34), n.color, 13, FontWeight.w900, shadow: true);
-      if (n.rssi != 0) _text(canvas, '${n.rssi} dBm', p + const Offset(0, 47), _sig(n.rssi), 10, FontWeight.w600);
+      final _lY = _isRootNode ? 38.0 : 34.0;
+      _text(canvas, n.label, p + Offset(0, _lY),
+          _isRootNode ? C.purple : n.color, 13, FontWeight.w900, shadow: true);
+      if (n.rssi != 0) _text(canvas, '${n.rssi} dBm', p + Offset(0, _lY+13),
+          _sig(n.rssi), 9, FontWeight.w500);
     }
   }
 
@@ -1412,7 +1443,8 @@ class _TopoPainter extends CustomPainter {
 
   @override
   bool shouldRepaint(_TopoPainter o) =>
-      o.nodeList.length != nodeList.length || o.edges.length != edges.length || flashes.isNotEmpty;
+      o.nodeList.length != nodeList.length || o.edges.length != edges.length ||
+      o.rootMac != rootMac || flashes.isNotEmpty;
 }
 
 // ═══════════════════════════════════════════════════════════════
